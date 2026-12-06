@@ -454,7 +454,7 @@
     <section class="air-panel" id="air-panel" aria-label="隔空弹奏" hidden>
       <div>
         <p id="air-status" role="status"></p>
-        <p>举起食指选键，轻弯食指弹下，伸直松开。</p>
+        <p>伸出食指选键，轻点一下就能弹响，伸直松开。</p>
         <p id="air-privacy">摄像头画面仅在本机处理。</p>
         <p id="air-help" hidden><span id="air-help-text"></span>
           <a id="air-online" href="https://minhnghia10444-cell.github.io/qinfang-piano/" target="_blank" rel="noopener">打开线上钢琴</a>
@@ -793,6 +793,8 @@
       highlightAirTarget(session, undefined);
       session.finger = null;
       session.bendAt = null;
+      session.neutral = undefined;
+      session.previousExtension = undefined;
       session.pressFrames = 0;
       session.armed = false;
       session.playing = false;
@@ -806,7 +808,7 @@
       airSession = undefined;
       if (session) {
         clearTimeout(session.permissionHint);
-        cancelAnimationFrame(session.frame);
+        session.cancelFrame?.();
         resetAirGesture(session);
         session.stream?.getTracks().forEach(track => track.stop());
         session.tracker?.close();
@@ -827,7 +829,7 @@
         return;
       }
 
-      const session = { lastFrame: -Infinity, lastVideoTime: -1, lastHand: -Infinity };
+      const session = { lastVideoTime: -1, lastHand: -Infinity };
       airSession = session;
       airPanel.hidden = false;
       airButton.setAttribute("aria-pressed", "true");
@@ -845,7 +847,12 @@
         // Unlock audio from the button click, before any asynchronous camera work.
         if (context && context.state !== "running") void context.resume().catch(() => {});
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          video: {
+            facingMode: "user",
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 45, max: 60 },
+          },
           audio: false,
         });
         clearTimeout(session.permissionHint);
@@ -882,7 +889,7 @@
         session.tracker = tracker;
         resetAirGesture(session);
         setAirStatus("把一只手放进摄像头画面。");
-        session.frame = requestAnimationFrame(time => trackAir(session, time));
+        nextAirFrame(session);
       } catch (error) {
         if (airSession !== session) return;
         const unavailable = error.name === "NotAllowedError" || error.name === "SecurityError";
@@ -917,9 +924,13 @@
     function aimAir(session, tip) {
       const rawX = 1 - tip.x;
       const rawY = tip.y;
-      const previous = session.finger;
-      const x = previous ? previous.x + (rawX - previous.x) * 0.57 : rawX;
-      const y = previous ? previous.y + (rawY - previous.y) * 0.57 : rawY;
+      const previous = session.finger || { x: rawX, y: rawY };
+      const dx = rawX - previous.x;
+      const dy = rawY - previous.y;
+      // Follow intentional movement quickly and smooth small landmark jitter.
+      const follow = Math.min(0.92, 0.44 + Math.hypot(dx, dy) * 13);
+      const x = previous.x + dx * follow;
+      const y = previous.y + dy * follow;
       session.finger = { x, y };
       const keyboard = keys.getBoundingClientRect();
       const viewport = keyboardScroll.getBoundingClientRect();
@@ -948,7 +959,7 @@
       const tip = hand?.[8];
       const extension = tip && indexExtension(worldHand || hand);
       if (!Number.isFinite(extension)) {
-        if (time - session.lastHand > 155) {
+        if (time - session.lastHand > 110) {
           resetAirGesture(session);
           setAirStatus("把一只手放进摄像头画面。");
         }
@@ -960,8 +971,13 @@
       airDot.style.top = (100 * tip.y) + "%";
       airDot.hidden = false;
 
-      if (extension >= 0.86) {
+      const previousExtension = session.previousExtension ?? extension;
+      session.previousExtension = extension;
+      // Learn how straight this player's finger is, without calibrating on a curled finger.
+      if (session.neutral === undefined && extension >= 0.82) session.neutral = extension;
+      if (extension >= Math.min(0.90, session.neutral - 0.035)) {
         if (session.playing) releaseNote(airInput);
+        session.neutral = Math.max(extension, session.neutral - 0.002);
         session.playing = false;
         session.armed = true;
         session.bendAt = null;
@@ -976,7 +992,8 @@
         if (!session.playing && !session.armed) setAirStatus("伸直食指准备弹奏。");
         return;
       }
-      if (session.bendAt === null && extension > 0.79) {
+      const bend = session.neutral - extension;
+      if (session.bendAt === null && bend < 0.07) {
         aimAir(session, tip);
         return;
       }
@@ -990,8 +1007,9 @@
         return;
       }
 
-      session.pressFrames = extension <= 0.68 ? session.pressFrames + 1 : 0;
-      if (session.pressFrames >= 2 && session.target) {
+      session.pressFrames = bend >= 0.105 ? session.pressFrames + 1 : 0;
+      const clearTap = bend >= 0.18 || previousExtension - extension >= 0.065;
+      if (session.target && session.pressFrames >= (clearTap ? 1 : 2)) {
         pressNote(airInput, session.target);
         session.playing = true;
         airCursor.setAttribute("data-playing", "");
@@ -999,16 +1017,26 @@
       }
     }
 
+    function nextAirFrame(session) {
+      const callback = time => trackAir(session, time);
+      if (typeof airVideo.requestVideoFrameCallback === "function") {
+        const frame = airVideo.requestVideoFrameCallback(callback);
+        session.cancelFrame = () => airVideo.cancelVideoFrameCallback(frame);
+      } else {
+        const frame = requestAnimationFrame(callback);
+        session.cancelFrame = () => cancelAnimationFrame(frame);
+      }
+    }
+
     function trackAir(session, time) {
       if (airSession !== session) return;
       try {
-        if (time - session.lastFrame >= 30 && airVideo.currentTime !== session.lastVideoTime) {
-          session.lastFrame = time;
+        if (airVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && airVideo.currentTime !== session.lastVideoTime) {
           session.lastVideoTime = airVideo.currentTime;
           const result = session.tracker.detectForVideo(airVideo, time);
           applyAirFrame(session, result.landmarks[0], result.worldLandmarks[0], time);
         }
-        session.frame = requestAnimationFrame(nextTime => trackAir(session, nextTime));
+        nextAirFrame(session);
       } catch (error) {
         stopAir("手势识别中断，重新开启隔空弹奏即可重试。");
         console.error("Air piano tracking interrupted", error);
