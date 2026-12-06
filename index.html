@@ -120,6 +120,8 @@
 
     .air-panel p { margin: 0; font-size: 13px; line-height: 1.6; }
     #air-status { color: var(--green); font-weight: 700; }
+    #air-help { margin-top: 4px; }
+    #air-help a { color: var(--green); font-weight: 700; }
     #air-privacy { color: var(--muted); font-size: 11px; }
     .air-preview {
       position: relative;
@@ -454,6 +456,9 @@
         <p id="air-status" role="status"></p>
         <p>举起食指选键，轻弯食指弹下，伸直松开。</p>
         <p id="air-privacy">摄像头画面仅在本机处理。</p>
+        <p id="air-help" hidden><span id="air-help-text"></span>
+          <a id="air-online" href="https://minhnghia10444-cell.github.io/qinfang-piano/" target="_blank" rel="noopener">打开线上钢琴</a>
+        </p>
       </div>
       <div class="air-preview" id="air-preview" aria-hidden="true" hidden>
         <video id="air-video" playsinline muted></video>
@@ -755,15 +760,25 @@
     const airButtonLabel = document.querySelector("#air-toggle-label");
     const airPanel = document.querySelector("#air-panel");
     const airStatus = document.querySelector("#air-status");
+    const airHelp = document.querySelector("#air-help");
+    const airHelpText = document.querySelector("#air-help-text");
+    const airOnline = document.querySelector("#air-online");
     const airPreview = document.querySelector("#air-preview");
     const airVideo = document.querySelector("#air-video");
     const airDot = document.querySelector("#air-preview-dot");
     const airCursor = document.querySelector("#air-cursor");
     const airInput = "air:index";
+    const openedFromFile = location.protocol === "file:";
+    const cameraBrowserHelp = "请在 Chrome 或 Edge 中打开线上钢琴，再点「隔空弹奏」。";
     let airSession;
 
     function setAirStatus(message) {
       if (airStatus.textContent !== message) airStatus.textContent = message;
+    }
+
+    function setAirHelp(message) {
+      airHelp.hidden = !message;
+      airHelpText.textContent = message;
     }
 
     function highlightAirTarget(session, note) {
@@ -786,10 +801,11 @@
       airDot.hidden = true;
     }
 
-    function stopAir(message = "") {
+    function stopAir(message = "", help = "") {
       const session = airSession;
       airSession = undefined;
       if (session) {
+        clearTimeout(session.permissionHint);
         cancelAnimationFrame(session.frame);
         resetAirGesture(session);
         session.stream?.getTracks().forEach(track => track.stop());
@@ -801,11 +817,13 @@
       airButtonLabel.textContent = "隔空弹奏";
       airPanel.hidden = !message;
       setAirStatus(message);
+      setAirHelp(help);
     }
 
     async function startAir() {
-      if (!navigator.mediaDevices?.getUserMedia || location.protocol === "file:") {
-        stopAir("请用线上页面或 localhost 打开隔空模式。");
+      const permissions = document.permissionsPolicy || document.featurePolicy;
+      if (!navigator.mediaDevices?.getUserMedia || permissions?.allowsFeature("camera") === false) {
+        stopAir("当前窗口无法请求摄像头权限。", cameraBrowserHelp);
         return;
       }
 
@@ -814,7 +832,13 @@
       airPanel.hidden = false;
       airButton.setAttribute("aria-pressed", "true");
       airButtonLabel.textContent = "关闭隔空";
-      setAirStatus("正在等待摄像头权限…");
+      setAirStatus("请在浏览器弹出的摄像头提示中点「允许」。");
+      setAirHelp(openedFromFile ? "如果本地文件没有弹出权限提示，" + cameraBrowserHelp : "");
+      session.permissionHint = setTimeout(() => {
+        if (airSession !== session) return;
+        setAirStatus("还在等待摄像头授权，请查看地址栏旁的提示。");
+        setAirHelp(cameraBrowserHelp);
+      }, 7000);
 
       try {
         const context = audioForPlayback();
@@ -824,8 +848,10 @@
           video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
           audio: false,
         });
-        if (airSession !== session) {
+        clearTimeout(session.permissionHint);
+        if (airSession !== session || document.hidden) {
           stream.getTracks().forEach(track => track.stop());
+          if (airSession === session) stopAir();
           return;
         }
         session.stream = stream;
@@ -836,9 +862,11 @@
         airPreview.hidden = false;
         await airVideo.play();
         if (airSession !== session) return;
+        setAirHelp("");
         setAirStatus("正在加载手势识别，首次启动可能需要几秒…");
 
-        const assets = new URL("./piano-air/", document.baseURI);
+        // Browsers block module imports from file: URLs, so local copies use the published assets.
+        const assets = new URL("./piano-air/", openedFromFile ? airOnline.href : document.baseURI);
         const { FilesetResolver, HandLandmarker } = await import(new URL("vision_bundle.mjs", assets).href);
         const wasm = await FilesetResolver.forVisionTasks(assets.href.replace(/\/$/, ""));
         if (airSession !== session) return;
@@ -857,12 +885,16 @@
         session.frame = requestAnimationFrame(time => trackAir(session, time));
       } catch (error) {
         if (airSession !== session) return;
+        const unavailable = error.name === "NotAllowedError" || error.name === "SecurityError";
+        if (unavailable) {
+          stopAir("摄像头未获授权。请在地址栏的站点设置中允许摄像头，再重试。", cameraBrowserHelp);
+          return;
+        }
         const message = {
-          NotAllowedError: "请在浏览器的站点设置中允许摄像头，再重试。",
           NotFoundError: "没有找到摄像头，请连接摄像头后重试。",
           NotReadableError: "摄像头可能正被其他应用占用，请关闭后重试。",
         }[error.name];
-        stopAir(message || "手势识别无法启动，请刷新页面后重试。");
+        stopAir(message || "手势识别无法启动。请联网后重试。", !message && openedFromFile ? cameraBrowserHelp : "");
         if (!message) console.error("Air piano could not start", error);
       }
     }
