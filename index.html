@@ -169,6 +169,7 @@
       box-shadow: 0 0 0 2px #315441, 0 2px 5px #192a2290;
     }
 
+    #air-cursor[data-muted] { background: #596661; border-style: dashed; }
     #air-cursor[data-playing] { background: #f1cd67; }
 
     .instrument {
@@ -210,8 +211,11 @@
     }
 
     .keyboard-tray {
+      --key-inset: clamp(10px, 1.4vw, 23px);
+      --key-height: clamp(285px, 30vw, 424px);
+      position: relative;
       min-width: 760px;
-      padding: 8px clamp(10px, 1.4vw, 23px) 0;
+      padding: 8px var(--key-inset) 0;
       container-type: inline-size;
       background: linear-gradient(#203832, #385c56 17%, #31544e 74%, #486b63 100%);
       box-shadow: inset 0 5px 14px #17241fab;
@@ -222,12 +226,24 @@
       position: relative;
       display: grid;
       grid-template-columns: repeat(var(--white-count), minmax(0, 1fr));
-      height: clamp(285px, 30vw, 424px);
+      height: var(--key-height);
       transform: perspective(157cqw) rotateX(14deg);
       transform-origin: center bottom;
       transform-style: preserve-3d;
       user-select: none;
       touch-action: pan-x;
+    }
+
+    .air-key-gap {
+      position: absolute;
+      z-index: 2;
+      inset: calc(8px + var(--key-height) * 0.60) var(--key-inset) auto;
+      height: clamp(22px, calc(var(--key-height) * 0.085), 36px);
+      border-block: 1px solid #f2dc9cbf;
+      border-radius: 3px;
+      background: repeating-linear-gradient(135deg, #305348ad 0 5px, #446b5bc9 5px 10px);
+      box-shadow: 0 0 0 1px #273e3780;
+      pointer-events: none;
     }
 
     .piano-key {
@@ -275,7 +291,7 @@
       position: relative;
       z-index: 1;
       height: 26px;
-      margin: 15px calc(-1 * clamp(10px, 1.4vw, 23px)) 0;
+      margin: 15px calc(-1 * var(--key-inset)) 0;
       border-top: 1px solid #66837a;
       background: linear-gradient(#557972, #38605a 32%, #31514c 82%, #294741);
       box-shadow: inset 0 1px #a3b8a942, inset 0 -2px #1b302d80;
@@ -455,6 +471,7 @@
       <div>
         <p id="air-status" role="status"></p>
         <p>伸出食指选键，轻点一下就能弹响，伸直松开。</p>
+        <p>上方弹黑键，下方弹白键。中间的斜纹带是防误触区。</p>
         <p id="air-privacy">摄像头画面仅在本机处理。</p>
         <p id="air-help" hidden><span id="air-help-text"></span>
           <a id="air-online" href="https://minhnghia10444-cell.github.io/qinfang-piano/" target="_blank" rel="noopener">打开线上钢琴</a>
@@ -474,6 +491,7 @@
       <div class="keyboard-scroll">
         <div class="keyboard-tray">
           <div class="keys" id="keys" role="group" aria-label="钢琴琴键"></div>
+          <div class="air-key-gap" id="air-key-gap" aria-hidden="true" hidden></div>
           <div class="box-lip" aria-hidden="true"></div>
         </div>
       </div>
@@ -767,6 +785,7 @@
     const airVideo = document.querySelector("#air-video");
     const airDot = document.querySelector("#air-preview-dot");
     const airCursor = document.querySelector("#air-cursor");
+    const airKeyGap = document.querySelector("#air-key-gap");
     const airInput = "air:index";
     const openedFromFile = location.protocol === "file:";
     const cameraBrowserHelp = "请在 Chrome 或 Edge 中打开线上钢琴，再点「隔空弹奏」。";
@@ -800,6 +819,7 @@
       session.playing = false;
       airCursor.hidden = true;
       airCursor.removeAttribute("data-playing");
+      airCursor.removeAttribute("data-muted");
       airDot.hidden = true;
     }
 
@@ -815,6 +835,7 @@
       }
       airVideo.srcObject = null;
       airPreview.hidden = true;
+      airKeyGap.hidden = true;
       airButton.setAttribute("aria-pressed", "false");
       airButtonLabel.textContent = "隔空弹奏";
       airPanel.hidden = !message;
@@ -888,6 +909,7 @@
         }
         session.tracker = tracker;
         resetAirGesture(session);
+        airKeyGap.hidden = false;
         setAirStatus("把一只手放进摄像头画面。");
         nextAirFrame(session);
       } catch (error) {
@@ -921,7 +943,25 @@
       return length > 0 ? (dx * tx + dy * ty + dz * tz) / length : NaN;
     }
 
-    function aimAir(session, tip) {
+    function airPoint(x, y) {
+      const keyboard = keys.getBoundingClientRect();
+      const viewport = keyboardScroll.getBoundingClientRect();
+      const left = Math.max(viewport.left, keyboard.left, 0);
+      const right = Math.min(viewport.right, keyboard.right, document.documentElement.clientWidth);
+      const top = Math.max(0, keyboard.top);
+      const bottom = Math.min(window.innerHeight, keyboard.bottom);
+      if (right - left < 12 || bottom - top < 14) return null;
+
+      const relativeX = Math.max(0, Math.min(1, (x - 0.14) / 0.72));
+      const relativeY = Math.max(0, Math.min(1, (y - 0.12) / 0.76));
+      const screenX = left + 4 + relativeX * (right - left - 8);
+      const screenY = top + 7 + relativeY * (bottom - top - 14);
+      const gap = airKeyGap.getBoundingClientRect();
+      const lane = screenY < gap.top ? "black" : screenY > gap.bottom ? "white" : null;
+      return { x: screenX, y: screenY, lane };
+    }
+
+    function aimAir(session, tip, allowTarget = true) {
       const rawX = 1 - tip.x;
       const rawY = tip.y;
       const previous = session.finger || { x: rawX, y: rawY };
@@ -932,27 +972,22 @@
       const x = previous.x + dx * follow;
       const y = previous.y + dy * follow;
       session.finger = { x, y };
-      const keyboard = keys.getBoundingClientRect();
-      const viewport = keyboardScroll.getBoundingClientRect();
-      const left = Math.max(viewport.left, keyboard.left, 0);
-      const right = Math.min(viewport.right, keyboard.right, document.documentElement.clientWidth);
-      const top = Math.max(0, keyboard.top);
-      const bottom = Math.min(window.innerHeight, keyboard.bottom);
-      if (right - left < 12 || bottom - top < 12) {
+      const point = airPoint(x, y);
+      if (!point) {
         airCursor.hidden = true;
         highlightAirTarget(session, undefined);
         return;
       }
 
-      const relativeX = Math.max(0, Math.min(1, (x - 0.14) / 0.72));
-      const relativeY = Math.max(0, Math.min(1, (y - 0.12) / 0.76));
-      const screenX = left + 4 + relativeX * (right - left - 8);
-      const screenY = top + 7 + relativeY * (bottom - top - 14);
-      const target = document.elementFromPoint(screenX, screenY)?.closest(".piano-key");
+      const target = allowTarget && point.lane
+        ? document.elementFromPoint(point.x, point.y)?.closest(".piano-key")
+        : null;
       const note = notesByButton.get(target);
+      const playable = note && note.black === (point.lane === "black");
       airCursor.hidden = false;
-      airCursor.style.transform = "translate(" + screenX + "px, " + screenY + "px)";
-      highlightAirTarget(session, note);
+      airCursor.toggleAttribute("data-muted", !playable);
+      airCursor.style.transform = "translate(" + point.x + "px, " + point.y + "px)";
+      highlightAirTarget(session, playable ? note : undefined);
     }
 
     function applyAirFrame(session, hand, worldHand, time) {
@@ -1010,6 +1045,13 @@
       session.pressFrames = bend >= 0.105 ? session.pressFrames + 1 : 0;
       const clearTap = bend >= 0.18 || previousExtension - extension >= 0.065;
       if (session.target && session.pressFrames >= (clearTap ? 1 : 2)) {
+        const targetLane = session.target.black ? "black" : "white";
+        if (airPoint(1 - tip.x, tip.y)?.lane !== targetLane) {
+          session.armed = false;
+          session.finger = null;
+          aimAir(session, tip, false);
+          return;
+        }
         pressNote(airInput, session.target);
         session.playing = true;
         airCursor.setAttribute("data-playing", "");
